@@ -7,20 +7,20 @@ Zero-dependency Node.js CLI to benchmark **streaming TTFT**, **tokens/sec throug
 Inspect the latest live 15-minute measured gateway benchmark directly from `https://en.modelseed.dev/telemetry.json`:
 
 ```bash
-npx github:uniteonline/modelseed-bench --live
+npx modelseed-bench --live
 ```
 
 ## Benchmark Models With Your Own API Key
 
 ```bash
 export MODELSEED_API_KEY="sk-..."
-npx github:uniteonline/modelseed-bench --preset modelseed
+npx modelseed-bench --preset modelseed
 ```
 
 Benchmark any custom OpenAI-compatible endpoint or local Ollama server:
 
 ```bash
-npx github:uniteonline/modelseed-bench \
+npx modelseed-bench \
   --base-url https://api.modelseed.dev/v1 \
   --models deepseek-v4-1-flash,glm-5.3-flash,qwen3.8-flash,gpt-6.2-sol,claude-opus-5-5-kiro
 ```
@@ -28,7 +28,7 @@ npx github:uniteonline/modelseed-bench \
 Output raw JSON for CI pipelines or automated cost tracking:
 
 ```bash
-npx github:uniteonline/modelseed-bench --preset modelseed --json
+npx modelseed-bench --preset modelseed --json
 ```
 
 ## Free Test Credits & Full Examples
