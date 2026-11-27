@@ -6,6 +6,15 @@
   "bin": {
     "modelseed-bench": "./bin/bench.mjs"
   },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "author": "Modelseed <admin@modelseed.dev>",
+  "bugs": {
+    "url": "https://github.com/uniteonline/modelseed-bench/issues"
+  },
   "scripts": {
     "start": "node ./bin/bench.mjs",
     "test": "node --test ./test/*.test.mjs"
