@@ -1,0 +1,32 @@
+{
+  "name": "modelseed-bench",
+  "version": "1.0.0",
+  "description": "Zero-dependency CLI to benchmark TTFT, tokens/sec, strict-JSON pass rate, and cost across any OpenAI-compatible AI API (DeepSeek, Claude, GPT, Qwen, GLM, Doubao, OpenRouter, Ollama).",
+  "type": "module",
+  "bin": {
+    "modelseed-bench": "./bin/bench.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/bench.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "keywords": [
+    "llm-benchmark",
+    "openai-api",
+    "deepseek-api",
+    "ttft",
+    "ai-gateway",
+    "modelseed",
+    "claude-code",
+    "codex"
+  ],
+  "homepage": "https://en.modelseed.dev/status/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/uniteonline/modelseed-bench.git"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}
