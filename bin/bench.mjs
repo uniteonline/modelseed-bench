@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
@@ -25,20 +26,62 @@ export const PRESETS = {
   },
 };
 
-export const MODEL_RATES_USD_PER_1M = {
-  'deepseek-v4-1-flash': { in: 0.082, out: 0.329 },
-  'deepseek-v4-pro': { in: 0.410, out: 1.231 },
-  'glm-5.3-flash': { in: 0.100, out: 0.351 },
-  'qwen3.8-flash': { in: 0.191, out: 0.644 },
-  'qwen4-max': { in: 0.836, out: 2.509 },
-  'gpt-6.2-sol': { in: 0.064, out: 0.321 },
-  'claude-opus-5-5-kiro': { in: 0.295, out: 1.477 },
-  'Doubao-Seed-2.1-pro': { in: 1.211, out: 6.055 },
-};
-
 export const DEFAULT_PROMPT =
   'Extract vendor, date, and amount_usd as strict minified JSON only (no markdown): ' +
   '"Invoice #409 from Orbit Cloud Ltd dated 2026-11-24 for USD 148.50."';
+
+export function isLocalhostUrl(url) {
+  try {
+    const { hostname } = new URL(url);
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
+export function sameOrigin(a, b) {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve API key strictly scoped to the target host so keys from one provider
+ * are never leaked to an unrelated --base-url or --preset.
+ */
+export function resolveApiKey({ presetName = 'modelseed', baseUrl, cliApiKey, env = process.env }) {
+  const preset = PRESETS[presetName];
+  if (!preset) {
+    throw new Error(`Unknown --preset "${presetName}". Valid presets: ${Object.keys(PRESETS).join(', ')}`);
+  }
+  const targetUrl = baseUrl || preset.baseUrl;
+  if (cliApiKey) return { apiKey: cliApiKey, source: '--api-key', targetUrl, preset };
+
+  // When --base-url overrides the preset host to a different origin, never fall back
+  // to any preset's environment variable — require explicit --api-key.
+  if (baseUrl && !sameOrigin(baseUrl, preset.baseUrl)) {
+    return { apiKey: '', source: 'none (custom --base-url)', targetUrl, preset };
+  }
+
+  const fromPresetEnv = env[preset.envKey] || '';
+  return {
+    apiKey: fromPresetEnv,
+    source: fromPresetEnv ? preset.envKey : 'none',
+    targetUrl,
+    preset,
+  };
+}
+
+export function loadRatesFile(filePath) {
+  const raw = readFileSync(filePath, 'utf8');
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Rates file must be a JSON object mapping model IDs to { "in": <usd_per_1m>, "out": <usd_per_1m> }.');
+  }
+  return parsed;
+}
 
 export function validateStrictJson(text) {
   const cleaned = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
@@ -50,19 +93,29 @@ export function validateStrictJson(text) {
   }
 }
 
-export function estimateCostUsd(model, promptTokens, completionTokens) {
-  const rate = MODEL_RATES_USD_PER_1M[model];
-  if (!rate) return null;
+export function estimateCostUsd(model, promptTokens, completionTokens, rates = null) {
+  if (!rates || typeof rates !== 'object') return null;
+  const rate = rates[model];
+  if (!rate || typeof rate.in !== 'number' || typeof rate.out !== 'number') return null;
   return Number(((promptTokens * rate.in + completionTokens * rate.out) / 1_000_000).toFixed(6));
 }
 
-export async function benchmarkModel({ baseUrl, apiKey, model, prompt = DEFAULT_PROMPT, maxTokens = 400, fetcher = fetch }) {
+export async function benchmarkModel({
+  baseUrl,
+  apiKey,
+  model,
+  prompt = DEFAULT_PROMPT,
+  maxTokens = 400,
+  rates = null,
+  fetcher = fetch,
+}) {
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const t0 = performance.now();
   let ttftMs = null;
   let content = '';
   let promptTokens = 0;
   let completionTokens = 0;
+  let reportedCostUsd = null;
 
   const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
@@ -92,6 +145,7 @@ export async function benchmarkModel({ baseUrl, apiKey, model, prompt = DEFAULT_
     content = String(payload?.choices?.[0]?.message?.content || '').trim();
     promptTokens = Number(payload?.usage?.prompt_tokens || 0);
     completionTokens = Number(payload?.usage?.completion_tokens || 0);
+    if (typeof payload?.usage?.cost === 'number') reportedCostUsd = payload.usage.cost;
     ttftMs = Math.max(1, Math.round(performance.now() - t0));
   } else {
     const reader = resp.body.getReader();
@@ -118,6 +172,7 @@ export async function benchmarkModel({ baseUrl, apiKey, model, prompt = DEFAULT_
           if (chunk?.usage) {
             promptTokens = Number(chunk.usage.prompt_tokens || promptTokens);
             completionTokens = Number(chunk.usage.completion_tokens || completionTokens);
+            if (typeof chunk.usage.cost === 'number') reportedCostUsd = chunk.usage.cost;
           }
         } catch { /* ignore partial chunk */ }
       }
@@ -130,7 +185,9 @@ export async function benchmarkModel({ baseUrl, apiKey, model, prompt = DEFAULT_
   const genMs = totalMs - ttftMs;
   const tps = Number((completionTokens / ((genMs >= 200 ? genMs : totalMs) / 1000)).toFixed(1));
   const jsonOk = validateStrictJson(content);
-  const costUsd = estimateCostUsd(model, promptTokens, completionTokens);
+  const costUsd = reportedCostUsd != null
+    ? Number(reportedCostUsd.toFixed(6))
+    : estimateCostUsd(model, promptTokens, completionTokens, rates);
 
   return {
     model,
@@ -183,6 +240,7 @@ async function main() {
       preset: { type: 'string', default: 'modelseed' },
       'base-url': { type: 'string' },
       'api-key': { type: 'string' },
+      rates: { type: 'string' },
       models: { type: 'string' },
       prompt: { type: 'string' },
       json: { type: 'boolean', default: false },
@@ -195,18 +253,19 @@ async function main() {
     console.log(`modelseed-bench — Zero-dependency OpenAI-compatible LLM latency, JSON & cost benchmark
 
 Usage:
-  modelseed-bench --live                           Show latest measured Modelseed gateway snapshot (no key needed)
-  modelseed-bench --preset modelseed               Benchmark default models using MODELSEED_API_KEY
-  modelseed-bench --base-url <url> --models a,b    Benchmark any OpenAI-compatible endpoint
+  modelseed-bench --live                                        Show latest measured Modelseed telemetry snapshot (no key needed)
+  modelseed-bench --preset modelseed                            Benchmark default models using MODELSEED_API_KEY
+  modelseed-bench --base-url <url> --api-key <key> --models a,b Benchmark any custom OpenAI-compatible endpoint
 
 Options:
   --preset <name>    modelseed | openrouter | openai | ollama (default: modelseed)
-  --base-url <url>   Override OpenAI-compatible base URL
-  --api-key <key>    Override API key (or set MODELSEED_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY)
+  --base-url <url>   Override OpenAI-compatible base URL (requires explicit --api-key unless localhost)
+  --api-key <key>    Explicit API key (otherwise only the selected preset's own env var is read)
+  --rates <file>     Optional JSON pricing table: { "<model>": { "in": <usd/1M>, "out": <usd/1M> } }
   --models <csv>     Comma-separated model IDs
   --prompt <text>    Custom prompt
   --json             Output raw JSON
-  --live             Fetch public live gateway telemetry from https://en.modelseed.dev/telemetry.json`);
+  --live             Fetch live gateway telemetry from https://en.modelseed.dev/telemetry.json`);
     return;
   }
 
@@ -215,22 +274,30 @@ Options:
     return;
   }
 
-  const preset = PRESETS[values.preset] || PRESETS.modelseed;
-  const baseUrl = values['base-url'] || preset.baseUrl;
-  const apiKey = values['api-key'] || process.env[preset.envKey] || process.env.MODELSEED_API_KEY || process.env.OPENAI_API_KEY || '';
-  if (!apiKey && values.preset !== 'ollama') {
-    console.error(`Missing API key. Set ${preset.envKey} (get $1-$2 free welcome credits at https://en.modelseed.dev/) or run with --live.`);
+  const { apiKey, targetUrl, preset } = resolveApiKey({
+    presetName: values.preset,
+    baseUrl: values['base-url'],
+    cliApiKey: values['api-key'],
+  });
+
+  if (!apiKey && values.preset !== 'ollama' && !isLocalhostUrl(targetUrl)) {
+    const hint = values['base-url'] && !sameOrigin(values['base-url'], preset.baseUrl)
+      ? 'Custom --base-url requires explicit --api-key (preset env vars are never sent to third-party hosts).'
+      : `Missing API key. Set ${preset.envKey} or pass --api-key (or run --live for public telemetry).`;
+    console.error(hint);
     process.exit(1);
   }
+
+  const rates = values.rates ? loadRatesFile(values.rates) : null;
   const models = values.models ? values.models.split(',').map(s => s.trim()).filter(Boolean) : preset.models;
   const prompt = values.prompt || DEFAULT_PROMPT;
 
   const results = [];
   for (const model of models) {
-    results.push(await benchmarkModel({ baseUrl, apiKey, model, prompt }));
+    results.push(await benchmarkModel({ baseUrl: targetUrl, apiKey, model, prompt, rates }));
   }
 
-  if (values.json) console.log(JSON.stringify({ baseUrl, measured_at: new Date().toISOString(), results }, null, 2));
+  if (values.json) console.log(JSON.stringify({ baseUrl: targetUrl, measured_at: new Date().toISOString(), results }, null, 2));
   else console.log(renderMarkdownTable(results));
 }
 

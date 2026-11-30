@@ -1,10 +1,10 @@
 # modelseed-bench
 
-Zero-dependency Node.js CLI to benchmark **streaming TTFT**, **tokens/sec throughput**, **strict-JSON reliability**, and **cost per 1,000 requests** across any OpenAI-compatible AI API (**Modelseed**, **OpenRouter**, **OpenAI**, **DeepSeek**, or local **Ollama/vLLM**).
+Zero-dependency Node.js CLI to benchmark **streaming TTFT**, **tokens/sec throughput**, **strict-JSON reliability**, and **optional cost per 1,000 requests** across any OpenAI-compatible AI API (**Modelseed**, **OpenRouter**, **OpenAI**, or local **Ollama/vLLM**).
 
-## Quick Start (Zero Install, Zero Key Needed for Live Snapshot)
+## Quick Start (No Key Needed for Live Snapshot)
 
-Inspect the latest live 15-minute measured gateway benchmark directly from `https://en.modelseed.dev/telemetry.json`:
+Inspect the latest server-measured gateway snapshot directly from `https://en.modelseed.dev/telemetry.json` (refreshed every 15 minutes):
 
 ```bash
 npx modelseed-bench --live
@@ -17,25 +17,42 @@ export MODELSEED_API_KEY="sk-..."
 npx modelseed-bench --preset modelseed
 ```
 
-Benchmark any custom OpenAI-compatible endpoint or local Ollama server:
+Benchmark any custom OpenAI-compatible endpoint (custom `--base-url` hosts require an explicit `--api-key`; provider env vars are strictly scoped to their matching preset host and never sent to third-party endpoints):
 
 ```bash
 npx modelseed-bench \
-  --base-url https://api.modelseed.dev/v1 \
-  --models deepseek-v4-1-flash,glm-5.3-flash,qwen3.8-flash,gpt-6.2-sol,claude-opus-5-5-kiro
+  --base-url https://your-gateway.example/v1 \
+  --api-key "$YOUR_GATEWAY_KEY" \
+  --models model-a,model-b
 ```
 
-Output raw JSON for CI pipelines or automated cost tracking:
+## Optional Cost Estimation (`--rates`)
+
+To avoid stale built-in prices, `modelseed-bench` does not hard-code token rates. It reports cost automatically when an endpoint includes `usage.cost` (or in `--live` mode), or when you pass an explicit JSON rate table:
+
+```bash
+npx modelseed-bench --preset modelseed --rates ./rates.json
+```
+
+Example `rates.json` (USD per 1M tokens):
+
+```json
+{
+  "deepseek-v4-1-flash": { "in": 0.082, "out": 0.329 },
+  "gpt-6.2-sol": { "in": 0.064, "out": 0.321 }
+}
+```
+
+Output raw JSON for CI pipelines:
 
 ```bash
 npx modelseed-bench --preset modelseed --json
 ```
 
-## Free Test Credits & Full Examples
+## Links
 
-- **Free welcome bonus (no card required):** [en.modelseed.dev](https://en.modelseed.dev/) (1,000–2,000 credits for new verified accounts)
 - **Live gateway status & telemetry feed:** [en.modelseed.dev/status/](https://en.modelseed.dev/status/) · [`/telemetry.json`](https://en.modelseed.dev/telemetry.json)
-- **Full starter repo (Python, Node, Claude Code, Codex, Kilo/Cline, Open WebUI, 1C BSL):** [uniteonline/modelseed-api-examples](https://github.com/uniteonline/modelseed-api-examples)
+- **Starter examples (Python, Node, Claude Code, Codex, Kilo/Cline, Open WebUI):** [uniteonline/modelseed-api-examples](https://github.com/uniteonline/modelseed-api-examples)
 
 ## License
 
