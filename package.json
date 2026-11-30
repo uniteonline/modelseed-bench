@@ -1,7 +1,7 @@
 {
   "name": "modelseed-bench",
-  "version": "1.1.0",
-  "description": "Zero-dependency CLI to benchmark TTFT, tokens/sec, strict-JSON pass rate, and cost across any OpenAI-compatible AI API (DeepSeek, Claude, GPT, Qwen, GLM, Doubao, OpenRouter, Ollama).",
+  "version": "1.2.0",
+  "description": "Zero-dependency CLI to benchmark TTFT, tokens/sec, strict-JSON pass rate, streaming fidelity, and prompt-caching hits across any OpenAI or Anthropic-compatible AI API gateway.",
   "type": "module",
   "bin": {
     "modelseed-bench": "bin/bench.mjs"

@@ -7,21 +7,37 @@ export const PRESETS = {
   modelseed: {
     baseUrl: 'https://api.modelseed.dev/v1',
     envKey: 'MODELSEED_API_KEY',
-    models: ['deepseek-v4-1-flash', 'glm-5.3-flash', 'qwen3.8-flash', 'gpt-6.2-sol', 'claude-opus-5-5-kiro'],
+    protocol: 'openai',
+    models: ['deepseek-v4-1-flash', 'glm-5.3-flash', 'qwen3.8-flash', 'gpt-6.2-sol'],
   },
   openrouter: {
     baseUrl: 'https://openrouter.ai/api/v1',
     envKey: 'OPENROUTER_API_KEY',
+    protocol: 'openai',
     models: ['deepseek/deepseek-chat', 'qwen/qwen-2.5-72b-instruct'],
   },
   openai: {
     baseUrl: 'https://api.openai.com/v1',
     envKey: 'OPENAI_API_KEY',
+    protocol: 'openai',
     models: ['gpt-4o-mini'],
+  },
+  deepseek: {
+    baseUrl: 'https://api.deepseek.com/v1',
+    envKey: 'DEEPSEEK_API_KEY',
+    protocol: 'openai',
+    models: ['deepseek-chat'],
+  },
+  anthropic: {
+    baseUrl: 'https://api.anthropic.com',
+    envKey: 'ANTHROPIC_API_KEY',
+    protocol: 'anthropic',
+    models: ['claude-sonnet-4-5'],
   },
   ollama: {
     baseUrl: 'http://127.0.0.1:11434/v1',
     envKey: 'OLLAMA_API_KEY',
+    protocol: 'openai',
     models: ['llama3.2'],
   },
 };
@@ -78,7 +94,7 @@ export function loadRatesFile(filePath) {
   const raw = readFileSync(filePath, 'utf8');
   const parsed = JSON.parse(raw);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Rates file must be a JSON object mapping model IDs to { "in": <usd_per_1m>, "out": <usd_per_1m> }.');
+    throw new Error('Rates file must be a JSON object mapping model IDs to { "in": <usd_per_1m>, "out": <usd_per_1m>, "cache_read"?: <usd_per_1m> }.');
   }
   return parsed;
 }
@@ -93,29 +109,69 @@ export function validateStrictJson(text) {
   }
 }
 
-export function estimateCostUsd(model, promptTokens, completionTokens, rates = null) {
+/**
+ * Extract cached token counts across OpenAI, DeepSeek, OpenRouter, and Anthropic usage formats.
+ */
+export function extractUsageMetrics(usage = {}) {
+  if (!usage || typeof usage !== 'object') {
+    return { promptTokens: 0, completionTokens: 0, cachedTokens: 0, cacheCreationTokens: 0, reportedCostUsd: null };
+  }
+  const promptTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
+  const completionTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
+  const cachedTokens = Number(
+    usage.prompt_tokens_details?.cached_tokens
+      ?? usage.prompt_cache_hit_tokens
+      ?? usage.cache_read_input_tokens
+      ?? 0,
+  );
+  const cacheCreationTokens = Number(usage.cache_creation_input_tokens ?? 0);
+  const reportedCostUsd = typeof usage.cost === 'number' ? usage.cost : null;
+  return { promptTokens, completionTokens, cachedTokens, cacheCreationTokens, reportedCostUsd };
+}
+
+export function estimateCostUsd(model, promptTokens, completionTokens, rates = null, cachedTokens = 0) {
   if (!rates || typeof rates !== 'object') return null;
   const rate = rates[model];
   if (!rate || typeof rate.in !== 'number' || typeof rate.out !== 'number') return null;
-  return Number(((promptTokens * rate.in + completionTokens * rate.out) / 1_000_000).toFixed(6));
+  const effectiveCached = Math.max(0, Math.min(promptTokens, cachedTokens || 0));
+  const uncachedPrompt = Math.max(0, promptTokens - effectiveCached);
+  const cacheReadRate = typeof rate.cache_read === 'number' ? rate.cache_read : rate.in;
+  const total = (uncachedPrompt * rate.in + effectiveCached * cacheReadRate + completionTokens * rate.out) / 1_000_000;
+  return Number(total.toFixed(6));
 }
 
-export async function benchmarkModel({
-  baseUrl,
-  apiKey,
-  model,
-  prompt = DEFAULT_PROMPT,
-  maxTokens = 400,
-  rates = null,
-  fetcher = fetch,
-}) {
+/**
+ * Generate a deterministic ~1,500-token reusable technical reference prefix so prompt caching
+ * exceeds the 1,024-token activation threshold on OpenAI, DeepSeek, Anthropic, Qwen, GLM, and Kimi.
+ */
+export function buildCacheAuditPrefix(repeatBlocks = 28) {
+  const header = [
+    'You are an automated gateway verification assistant. Follow all instructions strictly.',
+    'Below is a deterministic specification table used to test prefix prompt-caching behavior across API gateways.',
+  ];
+  const blocks = [];
+  for (let i = 1; i <= repeatBlocks; i++) {
+    const code = String(i).padStart(3, '0');
+    blocks.push(
+      `[SPEC-${code}] Route policy entry ${code}: region=eu-north-${(i % 4) + 1}, ` +
+      `protocol=https-tls13, retries=${(i % 3) + 1}, timeout_ms=${15000 + i * 250}, ` +
+      `cache_key_scope=prefix_exact_match, fallback_allowed=false, schema=strict_json_v1, ` +
+      `notes="Deterministic specification block ${code} for repeatable gateway cache-hit auditing without mutating system tokens."`,
+    );
+  }
+  return [...header, ...blocks].join('\n');
+}
+
+async function sendOpenAiRequest({ baseUrl, apiKey, model, messages, maxTokens = 400, fetcher = fetch }) {
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const t0 = performance.now();
   let ttftMs = null;
+  let lastChunkMs = null;
+  let streamChunks = 0;
   let content = '';
-  let promptTokens = 0;
-  let completionTokens = 0;
-  let reportedCostUsd = null;
+  let returnedModel = null;
+  let systemFingerprint = null;
+  let usage = { promptTokens: 0, completionTokens: 0, cachedTokens: 0, cacheCreationTokens: 0, reportedCostUsd: null };
 
   const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
@@ -129,24 +185,26 @@ export async function benchmarkModel({
       stream_options: { include_usage: true },
       max_tokens: maxTokens,
       temperature: 0,
-      messages: [{ role: 'user', content: prompt }],
+      messages,
     }),
     signal: AbortSignal.timeout(45000),
   });
 
   if (!resp.ok) {
     const body = await resp.text().catch(() => '');
-    return { model, ok: false, status: resp.status, error: body.slice(0, 140) };
+    return { ok: false, status: resp.status, error: body.slice(0, 160) };
   }
 
   const ct = (resp.headers.get('content-type') || '').toLowerCase();
   if (ct.includes('application/json')) {
     const payload = await resp.json();
     content = String(payload?.choices?.[0]?.message?.content || '').trim();
-    promptTokens = Number(payload?.usage?.prompt_tokens || 0);
-    completionTokens = Number(payload?.usage?.completion_tokens || 0);
-    if (typeof payload?.usage?.cost === 'number') reportedCostUsd = payload.usage.cost;
+    returnedModel = payload?.model || null;
+    systemFingerprint = payload?.system_fingerprint || null;
+    usage = extractUsageMetrics(payload?.usage);
     ttftMs = Math.max(1, Math.round(performance.now() - t0));
+    lastChunkMs = ttftMs;
+    streamChunks = content ? 1 : 0;
   } else {
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
@@ -164,15 +222,25 @@ export async function benchmarkModel({
         if (!raw || raw === '[DONE]') continue;
         try {
           const chunk = JSON.parse(raw);
+          if (chunk?.model && !returnedModel) returnedModel = chunk.model;
+          if (chunk?.system_fingerprint && !systemFingerprint) systemFingerprint = chunk.system_fingerprint;
           const delta = chunk?.choices?.[0]?.delta?.content;
           if (typeof delta === 'string' && delta.length > 0) {
-            if (ttftMs === null) ttftMs = Math.max(1, Math.round(performance.now() - t0));
+            const nowMs = Math.max(1, Math.round(performance.now() - t0));
+            if (ttftMs === null) ttftMs = nowMs;
+            lastChunkMs = nowMs;
+            streamChunks++;
             content += delta;
           }
           if (chunk?.usage) {
-            promptTokens = Number(chunk.usage.prompt_tokens || promptTokens);
-            completionTokens = Number(chunk.usage.completion_tokens || completionTokens);
-            if (typeof chunk.usage.cost === 'number') reportedCostUsd = chunk.usage.cost;
+            const u = extractUsageMetrics(chunk.usage);
+            usage = {
+              promptTokens: u.promptTokens || usage.promptTokens,
+              completionTokens: u.completionTokens || usage.completionTokens,
+              cachedTokens: u.cachedTokens || usage.cachedTokens,
+              cacheCreationTokens: u.cacheCreationTokens || usage.cacheCreationTokens,
+              reportedCostUsd: u.reportedCostUsd != null ? u.reportedCostUsd : usage.reportedCostUsd,
+            };
           }
         } catch { /* ignore partial chunk */ }
       }
@@ -181,26 +249,274 @@ export async function benchmarkModel({
 
   const totalMs = Math.max(1, Math.round(performance.now() - t0));
   if (ttftMs === null) ttftMs = totalMs;
-  if (!completionTokens) completionTokens = Math.max(1, Math.ceil(content.length / 3.5));
-  const genMs = totalMs - ttftMs;
-  const tps = Number((completionTokens / ((genMs >= 200 ? genMs : totalMs) / 1000)).toFixed(1));
-  const jsonOk = validateStrictJson(content);
-  const costUsd = reportedCostUsd != null
-    ? Number(reportedCostUsd.toFixed(6))
-    : estimateCostUsd(model, promptTokens, completionTokens, rates);
+  if (lastChunkMs === null) lastChunkMs = totalMs;
+  if (!usage.completionTokens) usage.completionTokens = Math.max(1, Math.ceil(content.length / 3.5));
 
   return {
-    model,
     ok: true,
     ttft_ms: ttftMs,
     total_ms: totalMs,
+    stream_chunks: streamChunks,
+    stream_span_ms: Math.max(0, lastChunkMs - ttftMs),
+    returned_model: returnedModel,
+    system_fingerprint: systemFingerprint,
+    content,
+    ...usage,
+  };
+}
+
+async function sendAnthropicRequest({ baseUrl, apiKey, model, systemText, userText, maxTokens = 400, cacheSystem = false, fetcher = fetch }) {
+  const cleanBase = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '');
+  const endpoint = `${cleanBase}/v1/messages`;
+  const t0 = performance.now();
+  let ttftMs = null;
+  let lastChunkMs = null;
+  let streamChunks = 0;
+  let content = '';
+  let returnedModel = null;
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cachedTokens = 0;
+  let cacheCreationTokens = 0;
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'anthropic-version': '2023-06-01',
+    Accept: 'text/event-stream',
+  };
+  if (apiKey) headers['x-api-key'] = apiKey;
+
+  const bodyObj = {
+    model,
+    max_tokens: maxTokens,
+    temperature: 0,
+    stream: true,
+    messages: [{ role: 'user', content: userText }],
+  };
+  if (systemText) {
+    bodyObj.system = cacheSystem
+      ? [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }]
+      : systemText;
+  }
+
+  const resp = await fetcher(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(bodyObj),
+    signal: AbortSignal.timeout(45000),
+  });
+
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    return { ok: false, status: resp.status, error: body.slice(0, 160) };
+  }
+
+  const ct = (resp.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('application/json')) {
+    const payload = await resp.json();
+    returnedModel = payload?.model || null;
+    content = (payload?.content || []).filter(b => b?.type === 'text').map(b => b.text).join('');
+    const u = extractUsageMetrics(payload?.usage);
+    promptTokens = u.promptTokens + u.cachedTokens + u.cacheCreationTokens;
+    completionTokens = u.completionTokens;
+    cachedTokens = u.cachedTokens;
+    cacheCreationTokens = u.cacheCreationTokens;
+    ttftMs = Math.max(1, Math.round(performance.now() - t0));
+    lastChunkMs = ttftMs;
+    streamChunks = content ? 1 : 0;
+  } else {
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let baseInput = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const raw = trimmed.slice(5).trim();
+        if (!raw) continue;
+        try {
+          const ev = JSON.parse(raw);
+          if (ev?.type === 'message_start' && ev?.message) {
+            returnedModel = ev.message.model || returnedModel;
+            const u = extractUsageMetrics(ev.message.usage);
+            baseInput = u.promptTokens;
+            cachedTokens = u.cachedTokens;
+            cacheCreationTokens = u.cacheCreationTokens;
+            promptTokens = baseInput + cachedTokens + cacheCreationTokens;
+          } else if (ev?.type === 'content_block_delta' && typeof ev?.delta?.text === 'string' && ev.delta.text.length > 0) {
+            const nowMs = Math.max(1, Math.round(performance.now() - t0));
+            if (ttftMs === null) ttftMs = nowMs;
+            lastChunkMs = nowMs;
+            streamChunks++;
+            content += ev.delta.text;
+          } else if (ev?.type === 'message_delta' && ev?.usage) {
+            const u = extractUsageMetrics(ev.usage);
+            if (u.completionTokens) completionTokens = u.completionTokens;
+            if (u.cachedTokens) cachedTokens = u.cachedTokens;
+            if (u.cacheCreationTokens) cacheCreationTokens = u.cacheCreationTokens;
+            if (u.promptTokens) baseInput = u.promptTokens;
+            promptTokens = baseInput + cachedTokens + cacheCreationTokens;
+          }
+        } catch { /* ignore partial chunk */ }
+      }
+    }
+  }
+
+  const totalMs = Math.max(1, Math.round(performance.now() - t0));
+  if (ttftMs === null) ttftMs = totalMs;
+  if (lastChunkMs === null) lastChunkMs = totalMs;
+  if (!completionTokens) completionTokens = Math.max(1, Math.ceil(content.length / 3.5));
+
+  return {
+    ok: true,
+    ttft_ms: ttftMs,
+    total_ms: totalMs,
+    stream_chunks: streamChunks,
+    stream_span_ms: Math.max(0, lastChunkMs - ttftMs),
+    returned_model: returnedModel,
+    system_fingerprint: null,
+    content,
+    promptTokens,
+    completionTokens,
+    cachedTokens,
+    cacheCreationTokens,
+    reportedCostUsd: null,
+  };
+}
+
+export async function benchmarkModel({
+  baseUrl,
+  apiKey,
+  model,
+  protocol = 'openai',
+  prompt = DEFAULT_PROMPT,
+  maxTokens = 400,
+  rates = null,
+  fetcher = fetch,
+}) {
+  const res = protocol === 'anthropic'
+    ? await sendAnthropicRequest({ baseUrl, apiKey, model, userText: prompt, maxTokens, fetcher })
+    : await sendOpenAiRequest({ baseUrl, apiKey, model, messages: [{ role: 'user', content: prompt }], maxTokens, fetcher });
+
+  if (!res.ok) return { model, ok: false, status: res.status, error: res.error };
+
+  const genMs = res.total_ms - res.ttft_ms;
+  const tps = Number((res.completionTokens / ((genMs >= 200 ? genMs : res.total_ms) / 1000)).toFixed(1));
+  const jsonOk = validateStrictJson(res.content);
+  const costUsd = res.reportedCostUsd != null
+    ? Number(res.reportedCostUsd.toFixed(6))
+    : estimateCostUsd(model, res.promptTokens, res.completionTokens, rates, res.cachedTokens);
+
+  return {
+    model,
+    returned_model: res.returned_model,
+    ok: true,
+    ttft_ms: res.ttft_ms,
+    total_ms: res.total_ms,
     tps,
+    stream_chunks: res.stream_chunks,
     json_ok: jsonOk,
-    prompt_tokens: promptTokens,
-    completion_tokens: completionTokens,
+    prompt_tokens: res.promptTokens,
+    cached_tokens: res.cachedTokens,
+    completion_tokens: res.completionTokens,
     cost_usd: costUsd,
     cost_per_1k_usd: costUsd != null ? Number((costUsd * 1000).toFixed(3)) : null,
-    sample: content.trim().slice(0, 120),
+    sample: res.content.trim().slice(0, 120),
+  };
+}
+
+/**
+ * Audit whether a gateway genuinely passes through and reports prompt caching (and true streaming)
+ * by sending two back-to-back requests sharing an identical ~1,500-token system prefix.
+ */
+export async function auditPromptCache({
+  baseUrl,
+  apiKey,
+  model,
+  protocol = 'openai',
+  rates = null,
+  pauseMs = 500,
+  prefixBlocks = 28,
+  fetcher = fetch,
+}) {
+  const prefix = buildCacheAuditPrefix(prefixBlocks);
+  const q1 = 'From [SPEC-001], return strict minified JSON only: {"turn":1,"spec":"SPEC-001","schema":"strict_json_v1"}';
+  const q2 = 'From [SPEC-002], return strict minified JSON only: {"turn":2,"spec":"SPEC-002","schema":"strict_json_v1"}';
+
+  const runTurn = (userText) => protocol === 'anthropic'
+    ? sendAnthropicRequest({ baseUrl, apiKey, model, systemText: prefix, userText, maxTokens: 160, cacheSystem: true, fetcher })
+    : sendOpenAiRequest({
+      baseUrl,
+      apiKey,
+      model,
+      messages: [
+        { role: 'system', content: prefix },
+        { role: 'user', content: userText },
+      ],
+      maxTokens: 160,
+      fetcher,
+    });
+
+  const turn1 = await runTurn(q1);
+  if (!turn1.ok) {
+    return { model, protocol, ok: false, stage: 'turn1', status: turn1.status, error: turn1.error };
+  }
+
+  if (pauseMs > 0) await new Promise(r => setTimeout(r, pauseMs));
+
+  const turn2 = await runTurn(q2);
+  if (!turn2.ok) {
+    return { model, protocol, ok: false, stage: 'turn2', status: turn2.status, error: turn2.error };
+  }
+
+  const cacheHitPct = turn2.promptTokens > 0
+    ? Number(((turn2.cachedTokens / turn2.promptTokens) * 100).toFixed(1))
+    : 0;
+  const cacheVerdict = turn2.cachedTokens > 0 ? 'VERIFIED_HIT' : 'NO_CACHE_REPORTED';
+  const maxChunks = Math.max(turn1.stream_chunks, turn2.stream_chunks);
+  const streamingVerdict = maxChunks >= 3 ? 'REAL_STREAM' : 'BUFFERED_OR_SHORT';
+
+  const turn1CostUsd = turn1.reportedCostUsd != null
+    ? Number(turn1.reportedCostUsd.toFixed(6))
+    : estimateCostUsd(model, turn1.promptTokens, turn1.completionTokens, rates, turn1.cachedTokens);
+  const turn2CostUsd = turn2.reportedCostUsd != null
+    ? Number(turn2.reportedCostUsd.toFixed(6))
+    : estimateCostUsd(model, turn2.promptTokens, turn2.completionTokens, rates, turn2.cachedTokens);
+
+  return {
+    model,
+    returned_model: turn2.returned_model || turn1.returned_model,
+    protocol,
+    ok: true,
+    cache_verdict: cacheVerdict,
+    cache_hit_pct: cacheHitPct,
+    streaming_verdict: streamingVerdict,
+    turn1: {
+      ttft_ms: turn1.ttft_ms,
+      total_ms: turn1.total_ms,
+      stream_chunks: turn1.stream_chunks,
+      prompt_tokens: turn1.promptTokens,
+      cached_tokens: turn1.cachedTokens,
+      cache_creation_tokens: turn1.cacheCreationTokens,
+      completion_tokens: turn1.completionTokens,
+      cost_usd: turn1CostUsd,
+    },
+    turn2: {
+      ttft_ms: turn2.ttft_ms,
+      total_ms: turn2.total_ms,
+      stream_chunks: turn2.stream_chunks,
+      prompt_tokens: turn2.promptTokens,
+      cached_tokens: turn2.cachedTokens,
+      cache_creation_tokens: turn2.cacheCreationTokens,
+      completion_tokens: turn2.completionTokens,
+      cost_usd: turn2CostUsd,
+    },
   };
 }
 
@@ -212,6 +528,25 @@ export function renderMarkdownTable(rows) {
     return `| \`${r.model}\` | OK | ${r.ttft_ms}ms | ${r.total_ms}ms | ${r.tps} | ${r.json_ok ? 'PASS' : 'FAIL'} | ${r.cost_per_1k_usd != null ? '$' + r.cost_per_1k_usd : '—'} |`;
   });
   return [header, sep, ...body].join('\n');
+}
+
+export function renderCacheAuditMarkdown(rows) {
+  const header = '| Model | Echoed Model | Cache Audit | Hit % (Turn 2) | Prompt / Cached | TTFT T1 → T2 | Streaming |';
+  const sep = '| --- | --- | :---: | ---: | ---: | ---: | :---: |';
+  const body = rows.map(r => {
+    if (!r.ok) return `| \`${r.model}\` | — | ERR ${r.status || ''} (${r.stage || ''}) | — | — | — | — |`;
+    const echo = r.returned_model ? `\`${r.returned_model}\`` : '—';
+    return `| \`${r.model}\` | ${echo} | **${r.cache_verdict}** | ${r.cache_hit_pct}% | ${r.turn2.prompt_tokens} / ${r.turn2.cached_tokens} | ${r.turn1.ttft_ms}ms → ${r.turn2.ttft_ms}ms | ${r.streaming_verdict} (${r.turn2.stream_chunks} chunks) |`;
+  });
+  return [header, sep, ...body].join('\n');
+}
+
+function safeHostLabel(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return 'unknown-host';
+  }
 }
 
 async function showLiveSnapshot() {
@@ -238,11 +573,13 @@ async function main() {
   const { values } = parseArgs({
     options: {
       preset: { type: 'string', default: 'modelseed' },
+      protocol: { type: 'string' },
       'base-url': { type: 'string' },
       'api-key': { type: 'string' },
       rates: { type: 'string' },
       models: { type: 'string' },
       prompt: { type: 'string' },
+      'audit-cache': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       live: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
@@ -250,22 +587,25 @@ async function main() {
   });
 
   if (values.help) {
-    console.log(`modelseed-bench — Zero-dependency OpenAI-compatible LLM latency, JSON & cost benchmark
+    console.log(`modelseed-bench — Zero-dependency LLM gateway latency, strict-JSON & prompt-cache auditor
 
 Usage:
-  modelseed-bench --live                                        Show latest measured Modelseed telemetry snapshot (no key needed)
-  modelseed-bench --preset modelseed                            Benchmark default models using MODELSEED_API_KEY
-  modelseed-bench --base-url <url> --api-key <key> --models a,b Benchmark any custom OpenAI-compatible endpoint
+  modelseed-bench --live                                                Show latest measured Modelseed telemetry snapshot (no key needed)
+  modelseed-bench --preset modelseed                                    Benchmark default models using MODELSEED_API_KEY
+  modelseed-bench --audit-cache --preset deepseek                       Verify whether a gateway reports real prompt-cache hits & streaming
+  modelseed-bench --audit-cache --base-url <url> --api-key <key> --models m1  Audit any custom OpenAI-compatible or Anthropic gateway
 
 Options:
-  --preset <name>    modelseed | openrouter | openai | ollama (default: modelseed)
-  --base-url <url>   Override OpenAI-compatible base URL (requires explicit --api-key unless localhost)
-  --api-key <key>    Explicit API key (otherwise only the selected preset's own env var is read)
-  --rates <file>     Optional JSON pricing table: { "<model>": { "in": <usd/1M>, "out": <usd/1M> } }
-  --models <csv>     Comma-separated model IDs
-  --prompt <text>    Custom prompt
-  --json             Output raw JSON
-  --live             Fetch live gateway telemetry from https://en.modelseed.dev/telemetry.json`);
+  --preset <name>       modelseed | openrouter | openai | deepseek | anthropic | ollama (default: modelseed)
+  --protocol <type>     openai | anthropic (defaults to preset protocol)
+  --base-url <url>      Override gateway base URL (requires explicit --api-key unless localhost)
+  --api-key <key>       Explicit API key (otherwise only the selected preset's own env var is read)
+  --audit-cache         Run 2-turn ~1.5k-token prefix prompt-cache & streaming integrity audit
+  --rates <file>        Optional JSON pricing table: { "<model>": { "in": <usd/1M>, "out": <usd/1M>, "cache_read"?: <usd/1M> } }
+  --models <csv>        Comma-separated model IDs
+  --prompt <text>       Custom prompt (standard benchmark mode)
+  --json                Output sanitized JSON report (hosts & metrics only, never keys)
+  --live                Fetch live gateway telemetry from https://en.modelseed.dev/telemetry.json`);
     return;
   }
 
@@ -280,6 +620,11 @@ Options:
     cliApiKey: values['api-key'],
   });
 
+  const protocol = values.protocol || preset.protocol || 'openai';
+  if (protocol !== 'openai' && protocol !== 'anthropic') {
+    throw new Error(`Unknown --protocol "${protocol}". Valid protocols: openai, anthropic`);
+  }
+
   if (!apiKey && values.preset !== 'ollama' && !isLocalhostUrl(targetUrl)) {
     const hint = values['base-url'] && !sameOrigin(values['base-url'], preset.baseUrl)
       ? 'Custom --base-url requires explicit --api-key (preset env vars are never sent to third-party hosts).'
@@ -290,15 +635,44 @@ Options:
 
   const rates = values.rates ? loadRatesFile(values.rates) : null;
   const models = values.models ? values.models.split(',').map(s => s.trim()).filter(Boolean) : preset.models;
-  const prompt = values.prompt || DEFAULT_PROMPT;
 
-  const results = [];
-  for (const model of models) {
-    results.push(await benchmarkModel({ baseUrl: targetUrl, apiKey, model, prompt, rates }));
+  if (values['audit-cache']) {
+    const results = [];
+    for (const model of models) {
+      results.push(await auditPromptCache({ baseUrl: targetUrl, apiKey, model, protocol, rates }));
+    }
+    if (values.json) {
+      console.log(JSON.stringify({
+        mode: 'audit-cache',
+        host: safeHostLabel(targetUrl),
+        protocol,
+        measured_at: new Date().toISOString(),
+        results,
+      }, null, 2));
+    } else {
+      console.log(`Prompt-Cache & Streaming Audit — host: ${safeHostLabel(targetUrl)} (${protocol})\n`);
+      console.log(renderCacheAuditMarkdown(results));
+    }
+    return;
   }
 
-  if (values.json) console.log(JSON.stringify({ baseUrl: targetUrl, measured_at: new Date().toISOString(), results }, null, 2));
-  else console.log(renderMarkdownTable(results));
+  const prompt = values.prompt || DEFAULT_PROMPT;
+  const results = [];
+  for (const model of models) {
+    results.push(await benchmarkModel({ baseUrl: targetUrl, apiKey, model, protocol, prompt, rates }));
+  }
+
+  if (values.json) {
+    console.log(JSON.stringify({
+      mode: 'benchmark',
+      host: safeHostLabel(targetUrl),
+      protocol,
+      measured_at: new Date().toISOString(),
+      results,
+    }, null, 2));
+  } else {
+    console.log(renderMarkdownTable(results));
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
