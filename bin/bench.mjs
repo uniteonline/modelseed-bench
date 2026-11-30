@@ -64,6 +64,18 @@ export function sameOrigin(a, b) {
 }
 
 /**
+ * Nearest-rank percentile over a numeric array (e.g., p=50, p=95).
+ */
+export function percentile(values, p) {
+  const nums = values.filter(v => typeof v === 'number' && Number.isFinite(v)).sort((a, b) => a - b);
+  if (!nums.length) return null;
+  if (nums.length === 1) return nums[0];
+  const rank = Math.ceil((Math.max(0, Math.min(100, p)) / 100) * nums.length);
+  const idx = Math.max(0, Math.min(nums.length - 1, rank - 1));
+  return nums[idx];
+}
+
+/**
  * Resolve API key strictly scoped to the target host so keys from one provider
  * are never leaked to an unrelated --base-url or --preset.
  */
@@ -250,6 +262,7 @@ async function sendOpenAiRequest({ baseUrl, apiKey, model, messages, maxTokens =
   const totalMs = Math.max(1, Math.round(performance.now() - t0));
   if (ttftMs === null) ttftMs = totalMs;
   if (lastChunkMs === null) lastChunkMs = totalMs;
+  const usageSource = usage.completionTokens > 0 ? 'upstream' : 'estimated';
   if (!usage.completionTokens) usage.completionTokens = Math.max(1, Math.ceil(content.length / 3.5));
 
   return {
@@ -260,6 +273,7 @@ async function sendOpenAiRequest({ baseUrl, apiKey, model, messages, maxTokens =
     stream_span_ms: Math.max(0, lastChunkMs - ttftMs),
     returned_model: returnedModel,
     system_fingerprint: systemFingerprint,
+    usage_source: usageSource,
     content,
     ...usage,
   };
@@ -371,6 +385,7 @@ async function sendAnthropicRequest({ baseUrl, apiKey, model, systemText, userTe
   const totalMs = Math.max(1, Math.round(performance.now() - t0));
   if (ttftMs === null) ttftMs = totalMs;
   if (lastChunkMs === null) lastChunkMs = totalMs;
+  const usageSource = completionTokens > 0 ? 'upstream' : 'estimated';
   if (!completionTokens) completionTokens = Math.max(1, Math.ceil(content.length / 3.5));
 
   return {
@@ -381,6 +396,7 @@ async function sendAnthropicRequest({ baseUrl, apiKey, model, systemText, userTe
     stream_span_ms: Math.max(0, lastChunkMs - ttftMs),
     returned_model: returnedModel,
     system_fingerprint: null,
+    usage_source: usageSource,
     content,
     promptTokens,
     completionTokens,
@@ -421,6 +437,7 @@ export async function benchmarkModel({
     total_ms: res.total_ms,
     tps,
     stream_chunks: res.stream_chunks,
+    usage_source: res.usage_source,
     json_ok: jsonOk,
     prompt_tokens: res.promptTokens,
     cached_tokens: res.cachedTokens,
@@ -428,6 +445,76 @@ export async function benchmarkModel({
     cost_usd: costUsd,
     cost_per_1k_usd: costUsd != null ? Number((costUsd * 1000).toFixed(3)) : null,
     sample: res.content.trim().slice(0, 120),
+  };
+}
+
+/**
+ * Run N measured streaming requests per model (with optional discarded warmup) and
+ * aggregate p50 / p95 latency, throughput, strict-JSON pass rate, and usage provenance.
+ */
+export async function benchmarkModelMulti({
+  baseUrl,
+  apiKey,
+  model,
+  protocol = 'openai',
+  prompt = DEFAULT_PROMPT,
+  maxTokens = 400,
+  rates = null,
+  runs = 5,
+  warmup = false,
+  fetcher = fetch,
+}) {
+  if (warmup) {
+    await benchmarkModel({ baseUrl, apiKey, model, protocol, prompt, maxTokens, rates, fetcher });
+  }
+
+  const samples = [];
+  for (let i = 0; i < runs; i++) {
+    samples.push(await benchmarkModel({ baseUrl, apiKey, model, protocol, prompt, maxTokens, rates, fetcher }));
+  }
+
+  const okRuns = samples.filter(s => s.ok);
+  const successRatePct = Number(((okRuns.length / runs) * 100).toFixed(1));
+  if (!okRuns.length) {
+    const firstErr = samples[0] || {};
+    return {
+      model,
+      ok: false,
+      runs_requested: runs,
+      runs_ok: 0,
+      success_rate_pct: 0,
+      status: firstErr.status,
+      error: firstErr.error,
+    };
+  }
+
+  const sources = new Set(okRuns.map(r => r.usage_source));
+  const usageSource = sources.size === 1 ? [...sources][0] : 'mixed';
+  const jsonPassed = okRuns.filter(r => r.json_ok).length;
+  const costValues = okRuns.map(r => r.cost_usd).filter(v => typeof v === 'number');
+  const avgCostUsd = costValues.length
+    ? Number((costValues.reduce((a, b) => a + b, 0) / costValues.length).toFixed(6))
+    : null;
+
+  return {
+    model,
+    returned_model: okRuns.find(r => r.returned_model)?.returned_model || null,
+    ok: true,
+    warmup,
+    runs_requested: runs,
+    runs_ok: okRuns.length,
+    success_rate_pct: successRatePct,
+    ttft_p50_ms: percentile(okRuns.map(r => r.ttft_ms), 50),
+    ttft_p95_ms: percentile(okRuns.map(r => r.ttft_ms), 95),
+    total_p50_ms: percentile(okRuns.map(r => r.total_ms), 50),
+    total_p95_ms: percentile(okRuns.map(r => r.total_ms), 95),
+    tps_p50: percentile(okRuns.map(r => r.tps), 50),
+    tps_p95: percentile(okRuns.map(r => r.tps), 95),
+    json_passed: jsonPassed,
+    json_pass_rate: `${jsonPassed}/${okRuns.length}`,
+    usage_source: usageSource,
+    cost_usd_avg: avgCostUsd,
+    cost_per_1k_usd: avgCostUsd != null ? Number((avgCostUsd * 1000).toFixed(3)) : null,
   };
 }
 
@@ -497,6 +584,7 @@ export async function auditPromptCache({
     cache_verdict: cacheVerdict,
     cache_hit_pct: cacheHitPct,
     streaming_verdict: streamingVerdict,
+    usage_source: turn2.usage_source,
     turn1: {
       ttft_ms: turn1.ttft_ms,
       total_ms: turn1.total_ms,
@@ -521,11 +609,22 @@ export async function auditPromptCache({
 }
 
 export function renderMarkdownTable(rows) {
-  const header = '| Model | Status | TTFT | Total | TPS | Strict JSON | Cost / 1k reqs |';
-  const sep = '| --- | --- | ---: | ---: | ---: | :---: | ---: |';
+  const header = '| Model | Status | TTFT | Total | TPS | Usage | Strict JSON | Cost / 1k reqs |';
+  const sep = '| --- | --- | ---: | ---: | ---: | :---: | :---: | ---: |';
   const body = rows.map(r => {
-    if (!r.ok) return `| \`${r.model}\` | ERR ${r.status || ''} | — | — | — | — | — |`;
-    return `| \`${r.model}\` | OK | ${r.ttft_ms}ms | ${r.total_ms}ms | ${r.tps} | ${r.json_ok ? 'PASS' : 'FAIL'} | ${r.cost_per_1k_usd != null ? '$' + r.cost_per_1k_usd : '—'} |`;
+    if (!r.ok) return `| \`${r.model}\` | ERR ${r.status || ''} | — | — | — | — | — | — |`;
+    const usageLabel = r.usage_source || 'upstream';
+    return `| \`${r.model}\` | OK | ${r.ttft_ms}ms | ${r.total_ms}ms | ${r.tps} | ${usageLabel} | ${r.json_ok ? 'PASS' : 'FAIL'} | ${r.cost_per_1k_usd != null ? '$' + r.cost_per_1k_usd : '—'} |`;
+  });
+  return [header, sep, ...body].join('\n');
+}
+
+export function renderMultiRunMarkdownTable(rows) {
+  const header = '| Model | Success | TTFT p50 / p95 | Total p50 / p95 | TPS p50 | Usage | Strict JSON | Cost / 1k reqs |';
+  const sep = '| --- | ---: | ---: | ---: | ---: | :---: | :---: | ---: |';
+  const body = rows.map(r => {
+    if (!r.ok) return `| \`${r.model}\` | 0/${r.runs_requested} (ERR ${r.status || ''}) | — | — | — | — | — | — |`;
+    return `| \`${r.model}\` | ${r.runs_ok}/${r.runs_requested} (${r.success_rate_pct}%) | ${r.ttft_p50_ms}ms / ${r.ttft_p95_ms}ms | ${r.total_p50_ms}ms / ${r.total_p95_ms}ms | ${r.tps_p50} | ${r.usage_source} | ${r.json_pass_rate} | ${r.cost_per_1k_usd != null ? '$' + r.cost_per_1k_usd : '—'} |`;
   });
   return [header, sep, ...body].join('\n');
 }
@@ -563,6 +662,7 @@ async function showLiveSnapshot() {
       ttft_ms: m.probe.ttft_ms,
       total_ms: m.probe.total_ms,
       tps: m.probe.tps,
+      usage_source: 'upstream',
       json_ok: m.probe.json_ok,
       cost_per_1k_usd: m.probe.cost_usd != null ? Number((m.probe.cost_usd * 1000).toFixed(3)) : null,
     }));
@@ -579,6 +679,8 @@ async function main() {
       rates: { type: 'string' },
       models: { type: 'string' },
       prompt: { type: 'string' },
+      runs: { type: 'string', default: '1' },
+      warmup: { type: 'boolean', default: false },
       'audit-cache': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       live: { type: 'boolean', default: false },
@@ -587,11 +689,11 @@ async function main() {
   });
 
   if (values.help) {
-    console.log(`modelseed-bench — Zero-dependency LLM gateway latency, strict-JSON & prompt-cache auditor
+    console.log(`modelseed-bench — Zero-dependency LLM gateway latency (p50/p95), strict-JSON & prompt-cache auditor
 
 Usage:
   modelseed-bench --live                                                Show latest measured Modelseed telemetry snapshot (no key needed)
-  modelseed-bench --preset modelseed                                    Benchmark default models using MODELSEED_API_KEY
+  modelseed-bench --preset modelseed --runs 5 --warmup                  Multi-run statistical benchmark (p50/p95 TTFT, TPS, usage provenance)
   modelseed-bench --audit-cache --preset deepseek                       Verify whether a gateway reports real prompt-cache hits & streaming
   modelseed-bench --audit-cache --base-url <url> --api-key <key> --models m1  Audit any custom OpenAI-compatible or Anthropic gateway
 
@@ -600,10 +702,12 @@ Options:
   --protocol <type>     openai | anthropic (defaults to preset protocol)
   --base-url <url>      Override gateway base URL (requires explicit --api-key unless localhost)
   --api-key <key>       Explicit API key (otherwise only the selected preset's own env var is read)
+  --runs <N>            Measured streaming requests per model, 1..50 (default: 1; >1 reports p50/p95 stats)
+  --warmup              Discard 1 warmup request per model before measuring (recommended with --runs)
   --audit-cache         Run 2-turn ~1.5k-token prefix prompt-cache & streaming integrity audit
   --rates <file>        Optional JSON pricing table: { "<model>": { "in": <usd/1M>, "out": <usd/1M>, "cache_read"?: <usd/1M> } }
   --models <csv>        Comma-separated model IDs
-  --prompt <text>       Custom prompt (standard benchmark mode)
+  --prompt <text>       Custom prompt (benchmark mode)
   --json                Output sanitized JSON report (hosts & metrics only, never keys)
   --live                Fetch live gateway telemetry from https://en.modelseed.dev/telemetry.json`);
     return;
@@ -612,6 +716,11 @@ Options:
   if (values.live) {
     await showLiveSnapshot();
     return;
+  }
+
+  const runs = Number(values.runs);
+  if (!Number.isInteger(runs) || runs < 1 || runs > 50) {
+    throw new Error(`Invalid --runs "${values.runs}". Pass an integer between 1 and 50.`);
   }
 
   const { apiKey, targetUrl, preset } = resolveApiKey({
@@ -658,6 +767,27 @@ Options:
 
   const prompt = values.prompt || DEFAULT_PROMPT;
   const results = [];
+  if (runs > 1 || values.warmup) {
+    for (const model of models) {
+      results.push(await benchmarkModelMulti({ baseUrl: targetUrl, apiKey, model, protocol, prompt, rates, runs, warmup: values.warmup }));
+    }
+    if (values.json) {
+      console.log(JSON.stringify({
+        mode: 'benchmark-multi',
+        host: safeHostLabel(targetUrl),
+        protocol,
+        runs,
+        warmup: values.warmup,
+        measured_at: new Date().toISOString(),
+        results,
+      }, null, 2));
+    } else {
+      console.log(`Statistical Benchmark (${runs} runs${values.warmup ? ' + 1 warmup' : ''}) — host: ${safeHostLabel(targetUrl)} (${protocol})\n`);
+      console.log(renderMultiRunMarkdownTable(results));
+    }
+    return;
+  }
+
   for (const model of models) {
     results.push(await benchmarkModel({ baseUrl: targetUrl, apiKey, model, protocol, prompt, rates }));
   }
@@ -667,6 +797,7 @@ Options:
       mode: 'benchmark',
       host: safeHostLabel(targetUrl),
       protocol,
+      runs: 1,
       measured_at: new Date().toISOString(),
       results,
     }, null, 2));

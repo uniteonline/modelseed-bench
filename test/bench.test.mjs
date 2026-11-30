@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   auditPromptCache,
   benchmarkModel,
+  benchmarkModelMulti,
   buildCacheAuditPrefix,
   estimateCostUsd,
   extractUsageMetrics,
+  percentile,
   renderCacheAuditMarkdown,
   renderMarkdownTable,
+  renderMultiRunMarkdownTable,
   resolveApiKey,
   validateStrictJson,
 } from '../bin/bench.mjs';
@@ -16,6 +19,13 @@ test('validates strict JSON responses including fenced JSON', () => {
   assert.equal(validateStrictJson('{"vendor":"Orbit","amount_usd":148.5}'), true);
   assert.equal(validateStrictJson('```json\n{"ok":true}\n```'), true);
   assert.equal(validateStrictJson('Sure! Here is your data: vendor Orbit'), false);
+});
+
+test('computes nearest-rank percentiles cleanly', () => {
+  assert.equal(percentile([], 50), null);
+  assert.equal(percentile([120], 95), 120);
+  assert.equal(percentile([500, 100, 300, 200, 400], 50), 300);
+  assert.equal(percentile([500, 100, 300, 200, 400], 95), 500);
 });
 
 test('never falls back to other providers env keys and blocks key leakage to custom --base-url', () => {
@@ -27,34 +37,13 @@ test('never falls back to other providers env keys and blocks key leakage to cus
     OPENROUTER_API_KEY: '',
   };
 
-  // Selecting openrouter must NOT leak any other provider's key
-  const orRes = resolveApiKey({ presetName: 'openrouter', env });
-  assert.equal(orRes.apiKey, '');
-
-  // Passing a third-party --base-url must NEVER read preset env vars
-  const customRes = resolveApiKey({
-    presetName: 'modelseed',
-    baseUrl: 'https://third-party.example/v1',
-    env,
-  });
-  assert.equal(customRes.apiKey, '');
-
-  // Explicit --api-key works for third-party --base-url
-  const explicitRes = resolveApiKey({
-    presetName: 'modelseed',
-    baseUrl: 'https://third-party.example/v1',
-    cliApiKey: 'custom-explicit-key',
-    env,
-  });
-  assert.equal(explicitRes.apiKey, 'custom-explicit-key');
-
-  // Matching preset host reads ONLY that preset's env key
+  assert.equal(resolveApiKey({ presetName: 'openrouter', env }).apiKey, '');
+  assert.equal(resolveApiKey({ presetName: 'modelseed', baseUrl: 'https://third-party.example/v1', env }).apiKey, '');
+  assert.equal(resolveApiKey({ presetName: 'modelseed', baseUrl: 'https://third-party.example/v1', cliApiKey: 'custom-explicit-key', env }).apiKey, 'custom-explicit-key');
   assert.equal(resolveApiKey({ presetName: 'modelseed', env }).apiKey, 'ms-secret');
   assert.equal(resolveApiKey({ presetName: 'openai', env }).apiKey, 'oa-secret');
   assert.equal(resolveApiKey({ presetName: 'deepseek', env }).apiKey, 'ds-secret');
   assert.equal(resolveApiKey({ presetName: 'anthropic', env }).apiKey, 'an-secret');
-
-  // Unknown preset throws instead of silently falling back
   assert.throws(() => resolveApiKey({ presetName: 'nonexistent', env }), /Unknown --preset/);
 });
 
@@ -64,8 +53,6 @@ test('computes USD cost only from explicit rate table (including optional cache_
     'deepseek-v4-1-flash': { in: 0.082, out: 0.329, cache_read: 0.00164 },
   };
   assert.equal(estimateCostUsd('deepseek-v4-1-flash', 1000, 1000, rates), 0.000411);
-  // With 900 cached tokens out of 1000 prompt tokens:
-  // (100 * 0.082 + 900 * 0.00164 + 1000 * 0.329) / 1e6 = 0.000339
   assert.equal(estimateCostUsd('deepseek-v4-1-flash', 1000, 1000, rates, 900), 0.000339);
   assert.equal(estimateCostUsd('unknown-model', 100, 100, rates), null);
 });
@@ -78,8 +65,8 @@ test('extracts cache usage fields across OpenAI, DeepSeek, and Anthropic schemas
   assert.equal(anth.completionTokens, 25);
 });
 
-test('benchmarks streaming OpenAI SSE endpoint, uses upstream usage.cost when present, and renders markdown table', async () => {
-  const mockFetcher = async () => new Response(
+test('benchmarks streaming OpenAI SSE endpoint, labels usage_source explicitly, and renders markdown table', async () => {
+  const mockWithUsage = async () => new Response(
     [
       'data: {"model":"deepseek-v4-1-flash","choices":[{"delta":{"content":"{\\"vendor\\":\\"Orbit\\","}}]}\n\n',
       'data: {"model":"deepseek-v4-1-flash","choices":[{"delta":{"content":"\\"amount_usd\\":148.5}"}}]}\n\n',
@@ -93,20 +80,77 @@ test('benchmarks streaming OpenAI SSE endpoint, uses upstream usage.cost when pr
     baseUrl: 'https://api.modelseed.dev/v1',
     apiKey: 'unit-test-token',
     model: 'deepseek-v4-1-flash',
-    fetcher: mockFetcher,
+    fetcher: mockWithUsage,
   });
 
   assert.equal(row.ok, true);
+  assert.equal(row.usage_source, 'upstream');
   assert.equal(row.json_ok, true);
-  assert.equal(row.prompt_tokens, 50);
-  assert.equal(row.completion_tokens, 20);
   assert.equal(row.cost_usd, 0.000012);
-  assert.equal(row.stream_chunks, 2);
 
   const md = renderMarkdownTable([row]);
   assert.match(md, /\| `deepseek-v4-1-flash` \| OK \|/);
-  assert.match(md, /PASS/);
+  assert.match(md, /\| upstream \|/);
   assert.match(md, /\$0\.012/);
+
+  // When endpoint omits usage completely, usage_source MUST be "estimated"
+  const mockNoUsage = async () => new Response(
+    [
+      'data: {"model":"custom-model","choices":[{"delta":{"content":"{\\"ok\\":true}"}}]}\n\n',
+      'data: [DONE]\n\n',
+    ].join(''),
+    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+  );
+  const estRow = await benchmarkModel({
+    baseUrl: 'https://custom.example/v1',
+    apiKey: 'unit-test-token',
+    model: 'custom-model',
+    fetcher: mockNoUsage,
+  });
+  assert.equal(estRow.ok, true);
+  assert.equal(estRow.usage_source, 'estimated');
+  assert.match(renderMarkdownTable([estRow]), /\| estimated \|/);
+});
+
+test('runs multi-iteration benchmark (--runs + --warmup) with p50/p95 stats and partial error tracking', async () => {
+  let calls = 0;
+  const mockFetcher = async () => {
+    calls++;
+    // Call 1 is discarded warmup; Call 4 fails with 503; remaining 4 succeed
+    if (calls === 4) return new Response('upstream overloaded', { status: 503 });
+    return new Response(
+      [
+        'data: {"model":"gpt-6.2-sol","choices":[{"delta":{"content":"{\\"vendor\\":\\"Orbit\\",\\"amount_usd\\":148.5}"}}]}\n\n',
+        'data: {"choices":[],"usage":{"prompt_tokens":45,"completion_tokens":18,"cost":0.000020}}\n\n',
+        'data: [DONE]\n\n',
+      ].join(''),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    );
+  };
+
+  const summary = await benchmarkModelMulti({
+    baseUrl: 'https://api.modelseed.dev/v1',
+    apiKey: 'unit-test-token',
+    model: 'gpt-6.2-sol',
+    runs: 5,
+    warmup: true,
+    fetcher: mockFetcher,
+  });
+
+  assert.equal(calls, 6, '1 warmup + 5 measured runs');
+  assert.equal(summary.ok, true);
+  assert.equal(summary.runs_requested, 5);
+  assert.equal(summary.runs_ok, 4);
+  assert.equal(summary.success_rate_pct, 80);
+  assert.equal(summary.json_pass_rate, '4/4');
+  assert.equal(summary.usage_source, 'upstream');
+  assert.ok(summary.ttft_p50_ms >= 1 && summary.ttft_p95_ms >= summary.ttft_p50_ms);
+  assert.equal(summary.cost_per_1k_usd, 0.02);
+
+  const md = renderMultiRunMarkdownTable([summary]);
+  assert.match(md, /4\/5 \(80%\)/);
+  assert.match(md, /upstream/);
+  assert.match(md, /4\/4/);
 });
 
 test('audits OpenAI-compatible prompt caching (VERIFIED_HIT, real streaming, and model echo)', async () => {

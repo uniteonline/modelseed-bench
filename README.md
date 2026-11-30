@@ -1,27 +1,48 @@
 # modelseed-bench
 
-Zero-dependency Node.js CLI to benchmark **streaming TTFT**, **tokens/sec throughput**, **strict-JSON reliability**, **streaming fidelity**, and **prompt-caching pass-through** across any OpenAI-compatible or Anthropic Messages API gateway (**OpenAI**, **Anthropic**, **DeepSeek**, **OpenRouter**, **Modelseed**, local **Ollama/vLLM**, or any custom `--base-url`).
+Zero-dependency Node.js CLI for **multi-run p50/p95 TTFT & TPS benchmarking**, **explicit usage provenance (`upstream` vs `estimated`)**, **strict-JSON reliability**, **SSE streaming fidelity**, and **prompt-caching pass-through audits** across any OpenAI-compatible or Anthropic Messages API gateway (**OpenAI**, **Anthropic**, **DeepSeek**, **OpenRouter**, **Modelseed**, local **Ollama/vLLM**, or any custom `--base-url`).
 
 > **Authorship disclosure:** Operator-built and maintained under the MIT license by [Modelseed](https://en.modelseed.dev/). All benchmarks and audits run client-side against whatever endpoint you specify; preset environment variables are strictly scoped to their matching host and never sent to third-party URLs.
 
 ## Quick Start (No Key Needed for Live Snapshot)
 
-Inspect the latest server-measured gateway snapshot from `https://en.modelseed.dev/telemetry.json` (refreshed every 15 minutes):
+Inspect Modelseed's own 15-minute server-measured gateway snapshot from `https://en.modelseed.dev/telemetry.json` (self-reported by Modelseed — run `--runs` or `--audit-cache` below to measure with your own key):
 
 ```bash
 npx modelseed-bench --live
 ```
 
+## Multi-Run Statistical Benchmark (`--runs` & `--warmup`)
+
+A single request is only a spot check. Pass `--runs <N>` (1..50) and `--warmup` to discard 1 cold connection warmup and measure **p50 / p95 TTFT**, **p50 / p95 total latency**, **p50 TPS**, **success rate**, **strict-JSON pass rate**, and explicit **`usage_source` (`upstream` vs `estimated`)**:
+
+```bash
+# Measure any OpenAI-compatible gateway across 5 runs + 1 warmup
+npx modelseed-bench \
+  --base-url https://your-gateway.example/v1 \
+  --api-key "$YOUR_GATEWAY_KEY" \
+  --models deepseek-chat,gpt-4o-mini \
+  --runs 5 --warmup
+
+# Or use a built-in preset (reads ONLY that preset's matching env var)
+export DEEPSEEK_API_KEY="$YOUR_DEEPSEEK_KEY"
+npx modelseed-bench --preset deepseek --runs 5 --warmup
+```
+
+Every table row and JSON entry labels `usage_source` as:
+- **`upstream`** — token counts came directly from the endpoint's `usage` payload
+- **`estimated`** — endpoint omitted `usage`; tokens were approximated from character length (never silently presented as upstream usage)
+
 ## Audit Prompt Caching & Streaming Fidelity (`--audit-cache`)
 
-Many coding-agent workloads (Claude Code, Codex CLI, Cline, OpenCode, SillyTavern) resend 80–97% repeated context on every turn. `--audit-cache` sends two back-to-back requests with an identical ~1,500-token deterministic system prefix and verifies:
+Coding-agent workloads (Claude Code, Codex CLI, Cline, OpenCode, SillyTavern) resend 80–97% repeated context on every turn. `--audit-cache` sends two back-to-back requests with an identical ~1,500-token deterministic system prefix and verifies:
 
-- Whether the gateway reports real prompt-cache reads (`prompt_tokens_details.cached_tokens`, `prompt_cache_hit_tokens`, or Anthropic `cache_read_input_tokens`)
+- Real prompt-cache reads (`prompt_tokens_details.cached_tokens`, DeepSeek `prompt_cache_hit_tokens`, or Anthropic `cache_read_input_tokens`)
 - Cache hit percentage on Turn 2 (`VERIFIED_HIT` vs `NO_CACHE_REPORTED`)
 - Model echo (`returned_model` vs requested model ID)
 - Streaming chunk integrity (`REAL_STREAM` vs `BUFFERED_OR_SHORT`)
 
-**Audit any custom OpenAI-compatible gateway:**
+**OpenAI-compatible endpoint:**
 
 ```bash
 npx modelseed-bench --audit-cache \
@@ -30,7 +51,7 @@ npx modelseed-bench --audit-cache \
   --models deepseek-chat,gpt-4o-mini
 ```
 
-**Audit an Anthropic Messages API endpoint (automatically sends `cache_control: { type: "ephemeral" }`):**
+**Anthropic Messages API endpoint (automatically sends `cache_control: { type: "ephemeral" }`):**
 
 ```bash
 npx modelseed-bench --audit-cache \
@@ -40,36 +61,12 @@ npx modelseed-bench --audit-cache \
   --models claude-sonnet-4-5
 ```
 
-**Audit with a built-in preset (strictly reads only that preset's own env var):**
-
-```bash
-# Supported presets: modelseed | openrouter | openai | deepseek | anthropic | ollama
-export DEEPSEEK_API_KEY="$YOUR_DEEPSEEK_KEY"
-npx modelseed-bench --audit-cache --preset deepseek
-```
-
-## Standard Latency & Strict-JSON Benchmark
-
-```bash
-export MODELSEED_API_KEY="$YOUR_MODELSEED_KEY"
-npx modelseed-bench --preset modelseed
-```
-
-Custom endpoints always require an explicit `--api-key` (unless `localhost` / `127.0.0.1`):
-
-```bash
-npx modelseed-bench \
-  --base-url https://your-gateway.example/v1 \
-  --api-key "$YOUR_GATEWAY_KEY" \
-  --models model-a,model-b
-```
-
 ## Optional Cost Estimation (`--rates`)
 
-To avoid stale built-in prices, `modelseed-bench` does not hard-code token rates. Cost is reported only when an endpoint returns `usage.cost` (or in `--live` mode), or when you pass an explicit JSON rate file (`cache_read` is optional):
+To avoid stale built-in prices, `modelseed-bench` never hard-codes token rates. Cost is reported only when an endpoint returns `usage.cost` (or in `--live` mode), or when you pass an explicit JSON rate file (`cache_read` is optional):
 
 ```bash
-npx modelseed-bench --audit-cache --preset modelseed --rates ./rates.json
+npx modelseed-bench --preset modelseed --runs 5 --warmup --rates ./rates.json
 ```
 
 Example `rates.json` (USD per 1M tokens):
@@ -84,7 +81,7 @@ Example `rates.json` (USD per 1M tokens):
 Output sanitized JSON (hosts and metrics only — API keys are never written to output) for CI pipelines or issue reports:
 
 ```bash
-npx modelseed-bench --audit-cache --preset deepseek --json
+npx modelseed-bench --preset deepseek --runs 5 --warmup --json
 ```
 
 ## Links

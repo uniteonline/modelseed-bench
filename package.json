@@ -1,7 +1,7 @@
 {
   "name": "modelseed-bench",
-  "version": "1.2.0",
-  "description": "Zero-dependency CLI to benchmark TTFT, tokens/sec, strict-JSON pass rate, streaming fidelity, and prompt-caching hits across any OpenAI or Anthropic-compatible AI API gateway.",
+  "version": "1.3.0",
+  "description": "Zero-dependency CLI for multi-run p50/p95 TTFT & TPS benchmarking, usage provenance tracking, strict-JSON checks, streaming fidelity, and prompt-caching pass-through audits across OpenAI and Anthropic-compatible AI gateways.",
   "type": "module",
   "bin": {
     "modelseed-bench": "bin/bench.mjs"
