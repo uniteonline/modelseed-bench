@@ -86,8 +86,9 @@ npx modelseed-bench --preset deepseek --runs 5 --warmup --json
 
 ## Links
 
-- **Live gateway status & telemetry feed:** [en.modelseed.dev/status/](https://en.modelseed.dev/status/) · [`/telemetry.json`](https://en.modelseed.dev/telemetry.json)
-- **Starter examples (Python, Node, Claude Code, Codex, Kilo/Cline, Open WebUI):** [uniteonline/modelseed-api-examples](https://github.com/uniteonline/modelseed-api-examples)
+- **Live gateway status & telemetry feed:** [en.modelseed.dev/status/](https://en.modelseed.dev/status/) · [modelseed.dev/status/](https://modelseed.dev/status/) · [`/telemetry.json`](https://modelseed.dev/telemetry.json)
+- **Prompt cache verification & unified gateway docs (RU):** [Верификация Prompt Caching](https://modelseed.dev/trust/cache-verification/) · [Единый AI API-шлюз](https://modelseed.dev/docs/ai-api-gateway/) · [DeepSeek API и цены](https://modelseed.dev/models/deepseek/) · [Тарифы в рублях](https://modelseed.dev/pricing/) · [OpenAI SDK (Python / Node.js)](https://modelseed.dev/docs/openai-sdk/)
+- **Starter examples (Make.com, Python, Node, Claude Code, Codex, Kilo/Cline, Open WebUI):** [uniteonline/modelseed-api-examples](https://github.com/uniteonline/modelseed-api-examples)
 
 ## License
 
